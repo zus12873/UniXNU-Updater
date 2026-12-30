@@ -45,6 +45,8 @@ python3 tests/test_ota_modified_config.py
 python3 tests/test_ota_acceptance.py
 ```
 
+在 Linux/WSL 等无法构建 Swift 客户端的主机上，可单独运行 `python3 tests/test_ota_acceptance.py Ota01ResidualPythonTests` 验证 Python 客户端与发布器的 OTA-01 安全规则。
+
 ## 发布与维护
 
 打包真实更新需要另行准备构建产物、签名私钥和对应的第三方许可文件。用 `--license-root` 指定包含 `UniXNU/` 和 `UniXNU-sheng/` 的工作区。安装前请备份数据并准备可用的恢复介质。

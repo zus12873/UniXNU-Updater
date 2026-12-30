@@ -8,7 +8,7 @@ Subcommands:
   keygen       generate the Ed25519 OTA signing keypair
   pack         build a signed OTA release directory from a stage directory
   publish-cmd  print the exact commands to publish a packed release directory
-  verify       verify a packed release directory (signature + hashes)
+  verify       verify a packed release directory (signature + hashes + unixnu.toml semantic rules)
 """
 from __future__ import annotations
 
@@ -55,6 +55,7 @@ DEFAULT_LICENSE_ROOTS = [PROJECT]
 
 VERSION_RE = re.compile(r"^[0-9A-Za-z][0-9A-Za-z._+-]{0,63}\Z")
 TARBALL_MAX_BYTES = 512 * 1024 * 1024
+TOML_MAX_BYTES = 1 * 1024 * 1024
 
 
 class PackError(Exception):
@@ -572,6 +573,26 @@ def _has_data_reset_token(args: str) -> bool:
         if tok == "data-reset" or tok.startswith("data-reset="):
             return True
     return False
+
+
+def _is_data_reset_install_entry(e: dict) -> bool:
+    """Only a complete confirm menu whose confirm_args actually carry a data-reset token is an install/reset item.
+
+    Entries that merely show a confirm prompt remain ordinary XNU entries and must keep
+    participating in data-persist/log-reserve/ufs-part layout and initrd seed checks.
+    """
+    if not isinstance(e, dict):
+        return False
+    confirm = e.get("confirm")
+    ct = e.get("confirm_titles")
+    ca = e.get("confirm_args")
+    if not (isinstance(confirm, str) and confirm.strip()
+            and isinstance(ct, list) and isinstance(ca, list)
+            and len(ct) > 0 and len(ct) == len(ca)
+            and all(isinstance(x, str) and x.strip() for x in ct)
+            and all(isinstance(x, str) and x.strip() for x in ca)):
+        return False
+    return any(_has_data_reset_token(x) for x in ca)
 
 
 def validate_gpuaddon_file(path: str):
@@ -1361,12 +1382,7 @@ def validate_unixnu_toml(data: bytes, allow_legacy_dup_persist: bool = False):
                         errors.append("启动项 '%s' 的 initrd='%s' 路径非法" % (eid_c, raw_rd))
                 else:
                     entry_initrd = nrd
-        has_full_confirm = (
-            isinstance(kv.get("confirm"), str) and bool(kv["confirm"].strip())
-            and isinstance(kv.get("confirm_args"), list) and len(kv["confirm_args"]) > 0
-            and isinstance(kv.get("confirm_titles"), list) and len(kv["confirm_titles"]) == len(kv["confirm_args"])
-        )
-        if has_full_confirm:
+        if _is_data_reset_install_entry(kv):
             continue
         if entry_initrd not in info["normal_initrds"]:
             info["normal_initrds"].append(entry_initrd)
@@ -1787,6 +1803,32 @@ def cmd_publish(a):
     return 0
 
 
+def read_toml_from_tarball(tar_path):
+    """Read-only, bounded read of EFI/UniXNU/unixnu.toml from an OTA tarball; never extracts to disk."""
+    with tarfile.open(tar_path, "r:gz") as tf:
+        found = []
+        for m in tf.getmembers():
+            name = m.name[2:] if m.name.startswith("./") else m.name
+            if name.startswith("/") or ".." in name.split("/"):
+                raise PackError("OTA 包中存在非法成员路径: %s" % m.name)
+            if name != TOML:
+                continue
+            if not m.isfile():
+                raise PackError("OTA 包中的 %s 不是普通文件" % TOML)
+            if m.size <= 0 or m.size > TOML_MAX_BYTES:
+                raise PackError("OTA 包中的 %s 大小 %d 字节非法（上限 %d 字节）" % (TOML, m.size, TOML_MAX_BYTES))
+            found.append(m)
+        if len(found) != 1:
+            raise PackError("OTA 包中 %s 数量为 %d（应恰好 1 个）" % (TOML, len(found)))
+        fh = tf.extractfile(found[0])
+        if fh is None:
+            raise PackError("无法读取 OTA 包中的 %s" % TOML)
+        data = fh.read(TOML_MAX_BYTES + 1)
+    if len(data) > TOML_MAX_BYTES:
+        raise PackError("OTA 包中的 %s 超过 %d 字节上限" % (TOML, TOML_MAX_BYTES))
+    return data
+
+
 def cmd_verify(a):
     d = os.path.abspath(a.dir)
     with open(os.path.join(d, "manifest.json"), "rb") as f:
@@ -1807,9 +1849,26 @@ def cmd_verify(a):
             raise PackError("manifest.base_os 必须为非空字符串: %r" % (raw_os,))
         _validate_base_os(raw_os)
     tp = os.path.join(d, m["tarball"]["filename"])
-    tok = sha256_file(tp) == m["tarball"]["sha256"]
+    try:
+        tok = sha256_file(tp) == m["tarball"]["sha256"]
+    except OSError:
+        tok = False
     log("[%s] %s SHA-256" % ("OK" if tok else "FAIL", m["tarball"]["filename"]))
-    return 0 if ok and tok else 1
+    t_ok = False
+    try:
+        toml_bytes = read_toml_from_tarball(tp)
+    except (PackError, tarfile.TarError, OSError) as e:
+        log("[FAIL] unixnu.toml 语义校验: %s" % e)
+    else:
+        terrs, _tinfo = validate_unixnu_toml(toml_bytes)
+        if terrs:
+            log("[FAIL] unixnu.toml 语义校验:")
+            for te in terrs:
+                log("       - %s" % te)
+        else:
+            log("[OK] unixnu.toml 语义校验")
+            t_ok = True
+    return 0 if ok and tok and t_ok else 1
 
 
 def main(argv=None):
@@ -1849,7 +1908,7 @@ def main(argv=None):
     c.add_argument("--dest", help="私有 HTTPS 目标，如 user@host:/var/www/ota/")
     c.set_defaults(func=cmd_publish)
 
-    v = sub.add_parser("verify", help="校验发布目录")
+    v = sub.add_parser("verify", help="校验发布目录（签名、哈希与 unixnu.toml 语义）")
     v.add_argument("--dir", required=True)
     v.add_argument("--pubkey")
     v.set_defaults(func=cmd_verify)

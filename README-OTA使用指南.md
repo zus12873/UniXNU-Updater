@@ -42,7 +42,7 @@ OTA 只更新 **Tier-1 白名单**文件：
 客户端每次更新都会：
 1. 先用内置公钥验证 `manifest.json` 的 **Ed25519 签名**（ssh-keygen SSHSIG，命名空间 `unixnu-ota`），通过后才信任其中的地址和哈希；
 2. 校验 OTA 包 SHA-256 和包内每个文件的 SHA-256；
-3. 检查 `unixnu.toml`：任何启动项的 `args` 不得含 `data-reset`，`args` 长度必须 ≤ 995 字节（初始化项的 `confirm_args = ["data-reset=1"]` 是手动选择项，允许保留）；
+3. 检查 `unixnu.toml`：任何启动项的普通 `args` 不得含 `data-reset`（裸 token 或任意 `data-reset=…`，包括 `=0`/`=1`/`=2`），`args` 长度必须 ≤ 995 字节；只有带非空 `confirm` 及等长 `confirm_titles`/`confirm_args` 的菜单项才允许在 `confirm_args` 中携带 `data-reset`（如 `confirm_args = ["data-reset=1"]` 的手动安装/重置项）。其他仅带确认提示但 `confirm_args` 无 `data-reset` 的启动项仍按普通 XNU 项检查 `data-persist`/`log-reserve`/`ufs-part` 布局和 initrd seed；
 4. 拒绝包含 `scratch-data.img`、`sharky-boot.cfg` 或白名单外文件的包；
 5. 根据备份、许可证、写入时的临时文件和恢复所需的峰值空间检查 `macos_esp` 剩余空间；
 6. 比对 `required_vroot_sha256` 与本机 `kernel.macho.vroot`，不一致时默认中止，需先确认根镜像兼容性；
@@ -89,6 +89,8 @@ python3 publisher/ota-publish.py pack \
 `--stage` 可以是 stage 目录、交付包根目录、`02-macos_esp-payload/` 或直接 `EFI/UniXNU/`。
 
 生成 `ota-<版本>.tar.gz`、`manifest.json`、`manifest.json.sig`、`SHA256SUMS.txt`、`ota_ed25519.pub`。
+
+`pack` 和 `verify` 都会调用同一套严格的 `unixnu.toml` 安全/语义校验（`verify` 只读解包归档内的 `EFI/UniXNU/unixnu.toml`，不写盘；签名或归档 SHA-256 校验失败、或 TOML 违反安全规则时返回非 0）。
 
 打印发布命令（确认无误后由你自己执行）：
 
@@ -170,3 +172,9 @@ python3 tests/test_ota_acceptance.py
 ```
 
 上述命令使用合成载荷、临时签名密钥、测试许可证及设备替身。测试涵盖两种发布模式、签名与归档校验、启动布局、持久化、跨客户端中断恢复、鉴权、诊断、安装脚本和正式应用隔离。无法监听本地端口时，测试通过本地套接字对传递 HTTP 请求与响应。
+
+在非 macOS 主机（如 Linux/WSL）上，可单独运行不依赖 Swift 构建的 Python 侧 OTA-01 回归用例：
+
+```bash
+python3 tests/test_ota_acceptance.py Ota01ResidualPythonTests
+```

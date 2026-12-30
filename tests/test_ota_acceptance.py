@@ -211,6 +211,19 @@ def make_toml(default_id="xnu", xnu_args="data-persist=2 log-reserve=1024 owner-
     )
 
 
+def make_confirm_no_reset_entry(entry_id, args, initrd=None, confirm_args='["quiet=1"]'):
+    """A confirm-menu XNU entry that is NOT an install/reset item (confirm_args have no data-reset)."""
+    block = (
+        '\n[[entry]]\nid = "%s"\ntitle = "Alt"\nconfirm = "Switch to it?"\n'
+        'confirm_titles = ["Switch"]\nconfirm_args = %s\n'
+        'type = "xnu"\npath = "Payloads/kernel.macho"\nargs = "%s"\n'
+        % (entry_id, confirm_args, args)
+    )
+    if initrd is not None:
+        block += 'initrd = "%s"\n' % initrd
+    return block
+
+
 class StaticServer:
     def __init__(self, directory, token=None, redirect_map=None):
         self.directory = directory
@@ -3831,6 +3844,222 @@ class OtaAcceptance(unittest.TestCase):
             self.accepted(other, cfg_001, esp_lrb, "rollback")
             v_lrb = json.loads(Path(esp_lrb, VERSION).read_bytes())
             self.assertEqual(v_lrb, v_leg_lrb)
+
+
+    # =========================================================================
+    # OTA-01 residual hardening: confirm-menu exemption, data-persist 0 -> >0, verify semantics
+    # =========================================================================
+    def test_11_ota01_residual_hardening(self):
+        # (A) A complete confirm menu whose confirm_args contain NO data-reset is still an ordinary
+        # XNU entry for layout and initrd seed checks (publisher pack + all clients).
+        layout_cases = [
+            ("persist", "data-persist=1 log-reserve=1024", None),
+            ("reserve", "data-persist=2 log-reserve=512", None),
+            ("ufs", "data-persist=2 log-reserve=1024 ufs-part=userdata", None),
+            ("seed", "data-persist=2 log-reserve=1024", "Payloads/seed-alt.dbrdisk"),
+        ]
+        for label, alt_args, initrd in layout_cases:
+            bad_toml = make_toml() + make_confirm_no_reset_entry("alt-" + label, alt_args, initrd=initrd)
+            stage = self._make_stage(self.tmp, "r3-confirm-" + label, tag=b"R3", toml_text=bad_toml)
+            out_dir = os.path.join(self.tmp, "r3-pub-confirm-" + label)
+            rp = run([PY, PUB, "pack", "--stage", stage, "--version", "27.3.11", "--out", out_dir,
+                      "--privkey", self.priv, "--mode", "private-full"])
+            self.assertNotEqual(rp.returncode, 0, "publisher accepted confirm-without-data-reset entry (%s)" % label)
+            expect_reason = "initrd seed" if label == "seed" else "布局"
+            self.assertIn(expect_reason, rp.stdout.decode(), (label, rp.stdout))
+            wr = self.mutate_signed_release("r3-wr-confirm-" + label, self.rel_v2_priv,
+                                            toml_bytes=bad_toml.encode("utf-8"))
+            srv = StaticServer(wr)
+            try:
+                cfg = self.write_cfg("r3-cfg-confirm-" + label, {"base_url": srv.url})
+                for kind in ("python", "swift"):
+                    esp = self.fresh_esp("r3-esp-confirm-%s-%s" % (label, kind), with_existing_backup=True)
+                    before = snapshot(esp)
+                    r = self.run_client(kind, cfg, "update", esp=esp)
+                    self.assertNotEqual(r.returncode, 0, "%s accepted confirm-without-data-reset entry (%s):\n%s"
+                                        % (kind, label, r.stdout.decode()))
+                    self.assertIn(expect_reason, r.stdout.decode(), (kind, label, r.stdout))
+                    self.assertEqual(before, snapshot(esp), "%s modified ESP on %s" % (kind, label))
+            finally:
+                srv.stop()
+
+        # (B) Current ordinary data-persist=0 must reject a new ordinary entry with data-persist>0
+        # (0 -> 2), while 0 -> 0 remains allowed.
+        zero_cur = make_toml(xnu_args="data-persist=0 log-reserve=1024")
+        for label, new_args, should_ok in [
+            ("zero_to_two", "data-persist=2 log-reserve=1024", False),
+            ("zero_to_zero", "data-persist=0 log-reserve=1024", True),
+        ]:
+            wr = self.mutate_signed_release("r3-wr-" + label, self.rel_v2_priv,
+                                            toml_bytes=make_toml(xnu_args=new_args).encode("utf-8"))
+            srv = StaticServer(wr)
+            try:
+                cfg = self.write_cfg("r3-cfg-" + label, {"base_url": srv.url})
+                for kind in ("python", "swift"):
+                    esp = self.fresh_esp("r3-esp-%s-%s" % (label, kind))
+                    with open(os.path.join(esp, "EFI/UniXNU/unixnu.toml"), "w", encoding="utf-8") as f:
+                        f.write(zero_cur)
+                    r = self.run_client(kind, cfg, "update", esp=esp, extra=["--dry-run"])
+                    if should_ok:
+                        self.assertEqual(r.returncode, 0, "%s rejected valid data-persist 0->0:\n%s"
+                                         % (kind, r.stdout.decode()))
+                    else:
+                        self.assertNotEqual(r.returncode, 0, "%s accepted ordinary data-persist 0->2" % kind)
+            finally:
+                srv.stop()
+
+        # (C) publisher verify must reject a correctly signed release whose TOML violates the
+        # semantic rules, while still accepting a valid release.
+        good_v = run([PY, PUB, "verify", "--dir", self.rel_v2_priv, "--pubkey", self.pub])
+        self.assertEqual(good_v.returncode, 0, good_v.stdout.decode())
+        verify_cases = [
+            ("reset_in_normal_args", make_toml(xnu_args="data-persist=2 data-reset=2 log-reserve=1024")),
+            ("confirm_no_reset_layout",
+             make_toml() + make_confirm_no_reset_entry("alt-verify", "data-persist=2 log-reserve=512")),
+        ]
+        for label, bad_toml in verify_cases:
+            wr = self.mutate_signed_release("r3-wr-verify-" + label, self.rel_v2_priv,
+                                            toml_bytes=bad_toml.encode("utf-8"))
+            rv = run([PY, PUB, "verify", "--dir", wr, "--pubkey", self.pub])
+            out = rv.stdout.decode()
+            self.assertNotEqual(rv.returncode, 0, "verify accepted signed bad TOML (%s):\n%s" % (label, out))
+            self.assertIn("[OK] manifest.json Ed25519 签名", out, label)
+            self.assertIn("unixnu.toml", out, label)
+
+        # A signed archive with the TOML member removed must also fail semantic verification.
+        wr_missing = self.mutate_signed_release("r3-wr-verify-missing-toml", self.rel_v2_priv,
+                                                drop_member="EFI/UniXNU/unixnu.toml")
+        rv_missing = run([PY, PUB, "verify", "--dir", wr_missing, "--pubkey", self.pub])
+        self.assertNotEqual(rv_missing.returncode, 0, "verify accepted a signed archive without unixnu.toml")
+
+        # (D) Legal confirm install/reset entries (confirm_args carry data-reset) remain accepted,
+        # even when their install layout differs from the default xnu entry.
+        legal_toml = make_toml(install_args="data-persist=1 log-reserve=512",
+                               confirm_args='["data-reset=1", "data-reset=2"]')
+        legal_stage = self._make_stage(self.tmp, "r3-legal-install", tag=b"R3", toml_text=legal_toml)
+        legal_rel = self._pack(legal_stage, "27.3.12", "r3-rel-legal")
+        legal_zero_toml = make_toml(xnu_args="data-persist=0 log-reserve=1024",
+                                    install_args="data-persist=1 log-reserve=512",
+                                    confirm_args='["data-reset=1", "data-reset=2"]')
+        legal_zero_stage = self._make_stage(self.tmp, "r3-legal-install-zero", tag=b"R3", toml_text=legal_zero_toml)
+        legal_zero_rel = self._pack(legal_zero_stage, "27.3.13", "r3-rel-legal-zero")
+        rv_legal = run([PY, PUB, "verify", "--dir", legal_rel, "--pubkey", self.pub])
+        self.assertEqual(rv_legal.returncode, 0, rv_legal.stdout.decode())
+        srv = StaticServer(legal_rel)
+        srv_zero = StaticServer(legal_zero_rel)
+        try:
+            cfg = self.write_cfg("r3-cfg-legal-install", {"base_url": srv.url})
+            cfg_zero = self.write_cfg("r3-cfg-legal-install-zero", {"base_url": srv_zero.url})
+            for kind in ("python", "swift"):
+                esp = self.fresh_esp("r3-esp-legal-install-" + kind)
+                r = self.run_client(kind, cfg, "update", esp=esp, extra=["--dry-run"])
+                self.assertEqual(r.returncode, 0, "%s rejected legal data-reset install entry:\n%s"
+                                 % (kind, r.stdout.decode()))
+                esp0 = self.fresh_esp("r3-esp-legal-install-zero-" + kind)
+                with open(os.path.join(esp0, "EFI/UniXNU/unixnu.toml"), "w", encoding="utf-8") as f:
+                    f.write(make_toml(xnu_args="data-persist=0 log-reserve=1024"))
+                r0 = self.run_client(kind, cfg_zero, "update", esp=esp0, extra=["--dry-run"])
+                self.assertEqual(r0.returncode, 0, "%s rejected legal data-reset install entry from data-persist=0:\n%s"
+                                 % (kind, r0.stdout.decode()))
+        finally:
+            srv.stop()
+            srv_zero.stop()
+
+
+class Ota01ResidualPythonTests(unittest.TestCase):
+    """Python-only OTA-01 residual checks that run on Linux/WSL without building the Swift app.
+
+    Run with: python3 tests/test_ota_acceptance.py Ota01ResidualPythonTests
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+
+        def load(name, path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        cls.client = load("unixnu_ota_ota01_residual", PY_CLI)
+        cls.pub = load("ota_publish_ota01_residual", PUB)
+
+    def test_confirm_menu_without_data_reset_keeps_layout_checks(self):
+        current = make_toml().encode("utf-8")
+        for label, alt_args in [
+            ("persist", "data-persist=1 log-reserve=1024"),
+            ("reserve", "data-persist=2 log-reserve=512"),
+            ("ufs", "data-persist=2 log-reserve=1024 ufs-part=userdata"),
+        ]:
+            bad = (make_toml() + make_confirm_no_reset_entry("alt-" + label, alt_args)).encode("utf-8")
+            cerrs, _ = self.client.validate_unixnu_toml(bad)
+            self.assertTrue(cerrs, label)
+            perrs, _ = self.pub.validate_unixnu_toml(bad)
+            self.assertTrue(perrs, label)
+            with self.assertRaises(self.client.OtaError, msg=label):
+                self.client.check_data_store_compat(current, bad)
+
+        # initrd seed consistency must also include confirm entries without data-reset.
+        seed_bad = (make_toml() + make_confirm_no_reset_entry(
+            "alt-seed", "data-persist=2 log-reserve=1024", initrd="Payloads/seed-alt.dbrdisk")).encode("utf-8")
+        for mod in (self.client, self.pub):
+            errs, _ = mod.validate_unixnu_toml(seed_bad)
+            self.assertTrue(any("initrd seed" in e for e in errs), errs)
+
+    def test_zero_persist_cannot_enable_ordinary_persist(self):
+        zero = make_toml(xnu_args="data-persist=0 log-reserve=1024").encode("utf-8")
+        two = make_toml(xnu_args="data-persist=2 log-reserve=1024").encode("utf-8")
+        with self.assertRaises(self.client.OtaError):
+            self.client.check_data_store_compat(zero, two)
+        # 0 -> 0 stays allowed (the install entry's data-reset confirm_args are exempt).
+        self.client.check_data_store_compat(zero, zero)
+
+    def test_data_reset_confirm_install_entry_still_allowed(self):
+        legal = make_toml(install_args="data-persist=1 log-reserve=512",
+                          confirm_args='["data-reset=1", "data-reset=2"]').encode("utf-8")
+        for mod in (self.client, self.pub):
+            errs, _ = mod.validate_unixnu_toml(legal)
+            self.assertEqual(errs, [])
+        self.client.check_data_store_compat(make_toml().encode("utf-8"), legal)
+        zero_cur = make_toml(xnu_args="data-persist=0 log-reserve=1024").encode("utf-8")
+        zero_legal = make_toml(xnu_args="data-persist=0 log-reserve=1024",
+                               install_args="data-persist=1 log-reserve=512",
+                               confirm_args='["data-reset=1", "data-reset=2"]').encode("utf-8")
+        self.client.check_data_store_compat(zero_cur, zero_legal)
+
+    def test_publisher_verify_rejects_signed_bad_toml(self):
+        if not os.path.exists("/usr/bin/ssh-keygen"):
+            self.skipTest("/usr/bin/ssh-keygen not available")
+        tmp = tempfile.mkdtemp(prefix="ota01-verify-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        key = os.path.join(tmp, "ota_ed25519")
+        subprocess.run(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "test", "-f", key],
+                       check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        pub = Path(key + ".pub").read_text()
+        Path(tmp, "ota_ed25519.pub").write_text(pub + "\n")
+
+        def signed_release(toml_bytes):
+            tar_path = os.path.join(tmp, "ota-test.tar.gz")
+            with tarfile.open(tar_path, "w:gz") as tf:
+                ti = tarfile.TarInfo("EFI/UniXNU/unixnu.toml")
+                ti.size = len(toml_bytes)
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(toml_bytes))
+            manifest = {"tarball": {"filename": "ota-test.tar.gz", "sha256": sha(tar_path)}}
+            mb = json.dumps(manifest, sort_keys=True).encode("utf-8")
+            Path(tmp, "manifest.json").write_bytes(mb)
+            Path(tmp, "manifest.json.sig").write_bytes(self.pub.ssh_sign(key, mb))
+
+        signed_release(make_toml().encode("utf-8"))
+        self.assertEqual(self.pub.main(["verify", "--dir", tmp]), 0)
+
+        signed_release(make_toml(xnu_args="data-persist=2 data-reset=2 log-reserve=1024").encode("utf-8"))
+        self.assertNotEqual(self.pub.main(["verify", "--dir", tmp]), 0)
+
+        signed_release((make_toml() + make_confirm_no_reset_entry(
+            "alt", "data-persist=2 log-reserve=512")).encode("utf-8"))
+        self.assertNotEqual(self.pub.main(["verify", "--dir", tmp]), 0)
 
 
 if __name__ == "__main__":

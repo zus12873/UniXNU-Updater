@@ -1215,7 +1215,7 @@ func normalInitrds(_ data: Data) throws -> Set<String> {
     let doc = try parseTomlStrict(String(decoding: data, as: UTF8.self))
     var paths = Set<String>()
     for entry in doc["entry"] as? [[String: Any]] ?? [] {
-        if entry["enabled"] as? Bool == false || entry["type"] as? String != "xnu" || hasCompleteConfirmMenu(entry) { continue }
+        if entry["enabled"] as? Bool == false || entry["type"] as? String != "xnu" || isDataResetInstallEntry(entry) { continue }
         paths.insert(normalizeEfiEspPath(entry["initrd"] as? String ?? "") ?? "")
     }
     guard !paths.isEmpty else { throw OtaError("缺少常规 XNU 启动项") }
@@ -1269,6 +1269,17 @@ func hasCompleteConfirmMenu(_ e: [String: Any]) -> Bool {
     return ctOk && caOk
 }
 
+/// Only a complete confirm menu whose confirm_args actually carry a data-reset token is an install/reset item.
+/// Entries that merely show a confirm prompt remain ordinary XNU entries and must keep participating in
+/// data-persist/log-reserve/ufs-part layout and initrd seed checks.
+func isDataResetInstallEntry(_ e: [String: Any]) -> Bool {
+    guard hasCompleteConfirmMenu(e), let ca = e["confirm_args"] as? [Any] else { return false }
+    for item in ca {
+        if let s = item as? String, hasDataResetToken(s) { return true }
+    }
+    return false
+}
+
 func resolveEffectiveDefaultEntry(_ doc: [String: Any], label: String) throws -> [String: Any] {
     guard let boot = doc["boot"] as? [String: Any],
           let did = boot["default"] as? String, !did.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -1315,7 +1326,7 @@ func checkDataStoreCompat(current: Data, incoming: Data, curAdtPath: String? = n
     var oldSeeds = Set<String>()
     for ce in ((curDoc["entry"] as? [[String: Any]]) ?? []) {
         if let en = ce["enabled"] as? Bool, !en { continue }
-        if hasCompleteConfirmMenu(ce) { continue }
+        if isDataResetInstallEntry(ce) { continue }
         if (ce["type"] as? String) == "xnu" {
             let c = effectiveStoreParamsForArgs((ce["args"] as? String) ?? "")
             let cid = (ce["id"] as? String) ?? "?"
@@ -1331,30 +1342,34 @@ func checkDataStoreCompat(current: Data, incoming: Data, curAdtPath: String? = n
             }
         }
     }
-    if cur.persist > 0 {
-        for e in ((newDoc["entry"] as? [[String: Any]]) ?? []) {
-            if let en = e["enabled"] as? Bool, !en { continue }
-            if hasCompleteConfirmMenu(e) { continue }
-            let etype = (e["type"] as? String) ?? "efi"
-            if etype != "xnu" { continue }
-            let eid = (e["id"] as? String) ?? "?"
-            let inc = effectiveStoreParamsForArgs((e["args"] as? String) ?? "")
-            if inc.persist != cur.persist {
-                throw OtaError("OTA 包启动项 '\(eid)' 的 data-persist 从 \(cur.persist) 变为 \(inc.persist)，会导致现有 macOS 用户数据无法持久保存或不可见，已拒绝更新。")
+    for e in ((newDoc["entry"] as? [[String: Any]]) ?? []) {
+        if let en = e["enabled"] as? Bool, !en { continue }
+        if isDataResetInstallEntry(e) { continue }
+        let etype = (e["type"] as? String) ?? "efi"
+        if etype != "xnu" { continue }
+        let eid = (e["id"] as? String) ?? "?"
+        let inc = effectiveStoreParamsForArgs((e["args"] as? String) ?? "")
+        if cur.persist == 0 {
+            if inc.persist > 0 {
+                throw OtaError("本机当前默认启动项 data-persist=0，但 OTA 包启动项 '\(eid)' 的 data-persist 从 0 变为 \(inc.persist)，可能重新暴露旧的持久化数据区，已拒绝更新。")
             }
-            if inc.reserve != cur.reserve {
-                throw OtaError("OTA 包启动项 '\(eid)' 的 log-reserve 从 \(cur.reserve) MiB 变为 \(inc.reserve) MiB，会移动持久化数据区位置并导致现有用户数据被视为空白，已拒绝更新。")
-            }
-            if inc.ufsPart != cur.ufsPart {
-                throw OtaError("OTA 包启动项 '\(eid)' 的 ufs-part 根分区从 \(cur.ufsPart ?? "default") 变为 \(inc.ufsPart ?? "default")，会改变持久化数据区几何位置并导致旧数据不可见，已拒绝更新。")
-            }
+            continue
+        }
+        if inc.persist != cur.persist {
+            throw OtaError("OTA 包启动项 '\(eid)' 的 data-persist 从 \(cur.persist) 变为 \(inc.persist)，会导致现有 macOS 用户数据无法持久保存或不可见，已拒绝更新。")
+        }
+        if inc.reserve != cur.reserve {
+            throw OtaError("OTA 包启动项 '\(eid)' 的 log-reserve 从 \(cur.reserve) MiB 变为 \(inc.reserve) MiB，会移动持久化数据区位置并导致现有用户数据被视为空白，已拒绝更新。")
+        }
+        if inc.ufsPart != cur.ufsPart {
+            throw OtaError("OTA 包启动项 '\(eid)' 的 ufs-part 根分区从 \(cur.ufsPart ?? "default") 变为 \(inc.ufsPart ?? "default")，会改变持久化数据区几何位置并导致旧数据不可见，已拒绝更新。")
         }
     }
     var newLayouts: Set<String> = []
     var newPersistInitrds: Set<String> = []
     for e in ((newDoc["entry"] as? [[String: Any]]) ?? []) {
         if let en = e["enabled"] as? Bool, !en { continue }
-        if hasCompleteConfirmMenu(e) { continue }
+        if isDataResetInstallEntry(e) { continue }
         if ((e["type"] as? String) ?? "efi") != "xnu" { continue }
         let inc = effectiveStoreParamsForArgs((e["args"] as? String) ?? "")
         newLayouts.insert("\(inc.persist):\(inc.reserve):\(inc.ufsPart ?? "")")
@@ -1551,7 +1566,7 @@ func validateUnixnuToml(_ data: Data, allowLegacyDupPersist: Bool = false) -> [S
                 errors.append("启动项 '\(eid)' 的 initrd 非法（不允许空字符串、尾斜杠、非 ASCII、fv: 或 OTA 备份目录）")
             }
         }
-        if !hasCompleteConfirmMenu(kv) {
+        if !isDataResetInstallEntry(kv) {
             let p = effectiveStoreParamsForArgs((kv["args"] as? String) ?? "")
             layouts.insert("\(p.persist):\(p.reserve):\(p.ufsPart ?? "")")
             if p.persist > 0 {

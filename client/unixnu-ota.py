@@ -11,7 +11,8 @@ Safety rules enforced here:
   * manifest.json Ed25519 (SSHSIG) signature is verified BEFORE any URL/hash is trusted
   * tarball SHA-256 + every extracted file SHA-256 verified against the signed manifest
   * only the Tier-1 whitelist is ever written; scratch-data.img / sharky-boot.cfg are never touched
-  * unixnu.toml must not carry data-reset=1 in boot args and args must be <= 995 bytes
+  * unixnu.toml must not carry any data-reset token in normal boot args (a data-reset is only
+    valid in confirm_args of a confirmed install/reset menu item) and args must be <= 995 bytes
   * required_vroot_sha256 must match the installed kernel.macho.vroot (unless --force-vroot)
   * current files are backed up to Payloads.prev/ + unixnu.toml.prev before writing
   * never reboots by itself; --notify only offers "立即重启" / "稍后重启"
@@ -1711,12 +1712,7 @@ def validate_unixnu_toml(data: bytes, allow_legacy_dup_persist: bool = False):
                         errors.append("启动项 '%s' 的 initrd='%s' 路径非法" % (eid_c, raw_rd))
                 else:
                     entry_initrd = nrd
-        has_full_confirm = (
-            isinstance(kv.get("confirm"), str) and bool(kv["confirm"].strip())
-            and isinstance(kv.get("confirm_args"), list) and len(kv["confirm_args"]) > 0
-            and isinstance(kv.get("confirm_titles"), list) and len(kv["confirm_titles"]) == len(kv["confirm_args"])
-        )
-        if has_full_confirm:
+        if _is_data_reset_install_entry(kv):
             continue
         if entry_initrd not in info["normal_initrds"]:
             info["normal_initrds"].append(entry_initrd)
@@ -1744,6 +1740,17 @@ def _has_complete_confirm_menu(e: dict) -> bool:
             and len(ct) > 0 and len(ct) == len(ca)
             and all(isinstance(x, str) and bool(x.strip()) for x in ct)
             and all(isinstance(x, str) and bool(x.strip()) for x in ca))
+
+
+def _is_data_reset_install_entry(e: dict) -> bool:
+    """Only a complete confirm menu whose confirm_args actually carry a data-reset token is an install/reset item.
+
+    Entries that merely show a confirm prompt remain ordinary XNU entries and must keep
+    participating in data-persist/log-reserve/ufs-part layout and initrd seed checks.
+    """
+    if not isinstance(e, dict) or not _has_complete_confirm_menu(e):
+        return False
+    return any(_has_data_reset_token(x) for x in e.get("confirm_args") or [])
 
 
 def _resolve_effective_default_entry(doc: dict, label: str) -> dict:
@@ -1799,7 +1806,7 @@ def check_data_store_compat(cur_toml_bytes, new_toml_bytes, cur_adt_path=None, n
     for ce in (cur_doc.get("entry") or []):
         if not isinstance(ce, dict) or ce.get("enabled") is False:
             continue
-        if _has_complete_confirm_menu(ce):
+        if _is_data_reset_install_entry(ce):
             continue
         if ce.get("type") == "xnu":
             cp, cr, cu = _effective_store_params_for_args(_str_args(ce, "本机当前 unixnu.toml"))
@@ -1812,26 +1819,29 @@ def check_data_store_compat(cur_toml_bytes, new_toml_bytes, cur_adt_path=None, n
             if cur_persist > 0 and cp > 0 and (cp != cur_persist or cr != cur_reserve or cu != cur_ufs):
                 raise OtaError("本机当前 unixnu.toml 存在多个不同的持久化布局（默认 %d/%d MiB/ufs=%r，启动项 '%s' 为 %d/%d MiB/ufs=%r），布局不明确已拒绝更新。" % (cur_persist, cur_reserve, cur_ufs, ce.get("id", "?"), cp, cr, cu))
 
-    if cur_persist > 0:
-        for e in (new_doc.get("entry") or []):
-            if not isinstance(e, dict):
-                continue
-            if e.get("enabled") is False:
-                continue
-            if _has_complete_confirm_menu(e):
-                continue
-            if e.get("type", "efi") != "xnu":
-                continue
-            np, nr, nu = _effective_store_params_for_args(_str_args(e, "OTA 包 unixnu.toml"))
-            if np != cur_persist:
-                raise OtaError("OTA 包启动项 '%s' 的 data-persist 从 %d 变为 %d，会导致现有 macOS 用户数据无法持久保存或不可见，已拒绝更新。" % (e.get("id", "?"), cur_persist, np))
-            if nr != cur_reserve:
-                raise OtaError("OTA 包启动项 '%s' 的 log-reserve 从 %d MiB 变为 %d MiB，会移动持久化数据区位置并导致现有用户数据被视为空白，已拒绝更新。" % (e.get("id", "?"), cur_reserve, nr))
-            if nu != cur_ufs:
-                raise OtaError("OTA 包启动项 '%s' 的 ufs-part 根分区从 %r 变为 %r，会改变持久化数据区几何位置并导致旧数据不可见，已拒绝更新。" % (e.get("id", "?"), cur_ufs, nu))
+    for e in (new_doc.get("entry") or []):
+        if not isinstance(e, dict):
+            continue
+        if e.get("enabled") is False:
+            continue
+        if _is_data_reset_install_entry(e):
+            continue
+        if e.get("type", "efi") != "xnu":
+            continue
+        np, nr, nu = _effective_store_params_for_args(_str_args(e, "OTA 包 unixnu.toml"))
+        if cur_persist == 0:
+            if np > 0:
+                raise OtaError("本机当前默认启动项 data-persist=0，但 OTA 包启动项 '%s' 的 data-persist 从 0 变为 %d，可能重新暴露旧的持久化数据区，已拒绝更新。" % (e.get("id", "?"), np))
+            continue
+        if np != cur_persist:
+            raise OtaError("OTA 包启动项 '%s' 的 data-persist 从 %d 变为 %d，会导致现有 macOS 用户数据无法持久保存或不可见，已拒绝更新。" % (e.get("id", "?"), cur_persist, np))
+        if nr != cur_reserve:
+            raise OtaError("OTA 包启动项 '%s' 的 log-reserve 从 %d MiB 变为 %d MiB，会移动持久化数据区位置并导致现有用户数据被视为空白，已拒绝更新。" % (e.get("id", "?"), cur_reserve, nr))
+        if nu != cur_ufs:
+            raise OtaError("OTA 包启动项 '%s' 的 ufs-part 根分区从 %r 变为 %r，会改变持久化数据区几何位置并导致旧数据不可见，已拒绝更新。" % (e.get("id", "?"), cur_ufs, nu))
     new_layouts = set()
     for e in (new_doc.get("entry") or []):
-        if not isinstance(e, dict) or e.get("enabled") is False or _has_complete_confirm_menu(e):
+        if not isinstance(e, dict) or e.get("enabled") is False or _is_data_reset_install_entry(e):
             continue
         if e.get("type", "efi") != "xnu":
             continue
